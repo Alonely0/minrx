@@ -425,6 +425,93 @@ fn test_find_iter_with_flags_not_bol() {
     assert!(results.is_empty());
 }
 
+fn all_captures(re: &Regex, haystack: &str) -> Vec<Vec<Option<(usize, usize)>>> {
+    let spans = |c: Box<[Option<Match>]>| c.iter().map(|m| m.map(|m| (m.start, m.end))).collect();
+    re.captures_iter(haystack)
+        .map(|c| spans(c.unwrap()))
+        .collect()
+}
+
+#[test]
+fn test_captures_iter_groups_of_every_match() {
+    let re = Regex::new("([a-z]+)=([0-9]+)").unwrap();
+    let expected = [
+        vec![Some((0, 3)), Some((0, 1)), Some((2, 3))],
+        vec![Some((4, 9)), Some((4, 6)), Some((7, 9))],
+    ];
+    assert_eq!(all_captures(&re, "a=1 bc=23 d="), expected);
+}
+
+#[test]
+fn test_captures_iter_no_matches() {
+    let re = Regex::new("(x)").unwrap();
+    assert!(all_captures(&re, "abc").is_empty());
+    assert!(all_captures(&re, "").is_empty());
+}
+
+#[test]
+fn test_captures_iter_clears_groups_of_the_previous_match() {
+    let re = Regex::new("(a)|(b)").unwrap();
+    let expected = [
+        vec![Some((0, 1)), Some((0, 1)), None],
+        vec![Some((1, 2)), None, Some((1, 2))],
+        vec![Some((2, 3)), Some((2, 3)), None],
+    ];
+    assert_eq!(all_captures(&re, "aba"), expected);
+}
+
+#[test]
+fn test_captures_iter_empty_matches() {
+    let re = Regex::new("(x*)").unwrap();
+    let both = |m| vec![Some(m), Some(m)];
+    assert_eq!(all_captures(&re, ""), [both((0, 0))]);
+    let expected = [both((0, 0)), both((1, 3)), both((3, 3)), both((4, 4))];
+    assert_eq!(all_captures(&re, "axxb"), expected);
+}
+
+#[test]
+fn test_captures_iter_keeps_the_context_of_later_matches() {
+    let re = |pattern| {
+        let options = RegexBuilder::new()
+            .bsd_extensions(true)
+            .gnu_extensions(true);
+        options.build(pattern).unwrap()
+    };
+    let both = |m| vec![Some(m), Some(m)];
+    assert_eq!(all_captures(&re("^(a)"), "aaa"), [both((0, 1))]);
+    assert_eq!(
+        all_captures(&re(r"\<(a)"), "aa a"),
+        [both((0, 1)), both((3, 4))]
+    );
+    assert_eq!(
+        all_captures(&re(r"\B(a)"), "aaa"),
+        [both((1, 2)), both((2, 3))]
+    );
+}
+
+#[test]
+fn test_captures_iter_with_flags_not_bol() {
+    let re = Regex::new("^(a)").unwrap();
+    let opts = MatchOptions::new().not_bol(true);
+    assert!(re.captures_iter_with("aaa", opts).next().is_none());
+}
+
+#[test]
+fn test_captures_iter_agrees_with_find_iter() {
+    for pattern in ["a*", "(a|ab)(c|bcd)*", "b|(a*)", "$", "(a)?b?"] {
+        let re = Regex::new(pattern).unwrap();
+        for haystack in ["", "a", "abcd", "baab", "abcdabcaab"] {
+            let spans: Vec<_> = re.find_iter(haystack).map(|m| m.unwrap()).collect();
+            let captures = re.captures_iter(haystack).map(|c| c.unwrap()[0].unwrap());
+            assert_eq!(
+                captures.collect::<Vec<_>>(),
+                spans,
+                "{pattern} on {haystack:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn test_error_unbalanced_paren() {
     let result = Regex::new("(a");
