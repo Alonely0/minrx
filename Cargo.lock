@@ -27,9 +27,9 @@ dependencies = [
 
 [[package]]
 name = "minrx-sys"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bb0e954df8c50bb21d93de3d6f0cd63de516aece96f966d6a84938ae50bf0dc"
+checksum = "0974bff4f4c9d34b65a3e278a0b7378d40bb79a6554efa7bc6c8913808b501d2"
 dependencies = [
  "cc",
 ]
