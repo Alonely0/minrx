@@ -51,9 +51,22 @@ pub struct Match {
 #[must_use = "This value does nothing on its own -- you must advance the \
               iterator to start matching."]
 pub struct MatchIter<'r, 'h> {
+    cursor: Cursor<'r, 'h>,
+    rm: minrx_regmatch_t,
+}
+
+/// An iterator over the captures of all matches on a haystack.
+#[must_use = "This value does nothing on its own -- you must advance the \
+              iterator to start matching."]
+pub struct CapturesIter<'r, 'h> {
+    cursor: Cursor<'r, 'h>,
+    rm: Box<[minrx_regmatch_t]>,
+}
+
+/// Internal utility. Finds the matches on a haystack one after another.
+struct Cursor<'r, 'h> {
     regex: &'r Regex,
     haystack: &'h [u8],
-    rm: minrx_regmatch_t,
     options: MatchOptions,
     resuming: bool,
     is_done: bool,
@@ -231,14 +244,7 @@ impl Regex {
         res.map(|found| {
             found.then(|| {
                 unsafe { buf.set_len(n_matches) };
-                buf.into_iter()
-                    .map(|m: minrx_regmatch_t| {
-                        Some(Match {
-                            start: m.rm_so.try_into().ok()?,
-                            end: m.rm_eo.try_into().ok()?,
-                        })
-                    })
-                    .collect()
+                captures_from(&buf)
             })
         })
     }
@@ -277,12 +283,31 @@ impl Regex {
         options: MatchOptions,
     ) -> MatchIter<'r, 'h> {
         MatchIter {
-            regex: self,
-            haystack: haystack.as_ref(),
+            cursor: Cursor::new(self, haystack.as_ref(), options),
             rm: minrx_regmatch_t { rm_so: 0, rm_eo: 0 },
-            options,
-            resuming: false,
-            is_done: false,
+        }
+    }
+
+    /// Returns an iterator over the captures of all matches of the pattern.
+    /// Its behavior can be customized with [`Self::captures_iter_with`].
+    pub fn captures_iter<'r, 'h>(
+        &'r self,
+        haystack: &'h (impl AsRef<[u8]> + ?Sized),
+    ) -> CapturesIter<'r, 'h> {
+        self.captures_iter_with(haystack, MatchOptions::new())
+    }
+
+    /// Returns an iterator over the captures of all matches of the pattern.
+    /// Allows for some execution options.
+    pub fn captures_iter_with<'r, 'h>(
+        &'r self,
+        haystack: &'h (impl AsRef<[u8]> + ?Sized),
+        options: MatchOptions,
+    ) -> CapturesIter<'r, 'h> {
+        let rm = minrx_regmatch_t { rm_so: 0, rm_eo: 0 };
+        CapturesIter {
+            cursor: Cursor::new(self, haystack.as_ref(), options),
+            rm: vec![rm; self.capture_len() + 1].into(),
         }
     }
 
@@ -522,6 +547,53 @@ impl MatchError {
     }
 }
 
+impl<'r, 'h> Cursor<'r, 'h> {
+    fn new(regex: &'r Regex, haystack: &'h [u8], options: MatchOptions) -> Self {
+        Self {
+            regex,
+            haystack,
+            options,
+            resuming: false,
+            is_done: false,
+        }
+    }
+
+    /// Advances to the next match and writes it to `rm`, which must still hold
+    /// the previous one.
+    fn advance(&mut self, rm: &mut [minrx_regmatch_t]) -> Option<Result<(), MatchError>> {
+        if self.is_done {
+            return None;
+        }
+
+        if self.resuming && rm[0].rm_so == rm[0].rm_eo {
+            if rm[0].rm_eo.cast_unsigned() >= self.haystack.len() {
+                self.is_done = true;
+                return None;
+            }
+            // MINRX_REG_RESUME only repositions when `rm_eo > 0`, so an empty
+            // match would otherwise be found again forever. This bumps it
+            // forward one character.
+            rm[0].rm_eo += 1;
+        }
+
+        self.options = self.options.resume(self.resuming);
+        self.resuming = true;
+
+        let buf = Some(NonNull::from(rm));
+        match unsafe { self.regex.regnexec(self.haystack, buf, self.options) } {
+            Ok(true) => Some(Ok(())),
+            Ok(false) => {
+                self.is_done = true;
+                None
+            }
+            Err(e) => {
+                self.is_done = true;
+                Some(Err(e))
+            }
+        }
+    }
+}
+
 impl Iterator for MatchIter<'_, '_> {
     type Item = Result<Match, MatchError>;
 
@@ -533,49 +605,39 @@ impl Iterator for MatchIter<'_, '_> {
     /// MinRX library, or an allocation failure (it ought not to allocate at
     /// this stage, though). Therefore, this is unlikely to error.
     fn next(&mut self) -> Option<Self::Item> {
-        if self.is_done {
-            return None;
-        }
-
-        self.options = self.options.resume(self.resuming);
-
-        let res = unsafe {
-            self.regex.regnexec(
-                self.haystack,
-                Some(non_null_slice(&mut self.rm, 1)),
-                self.options,
-            )
-        };
-
-        match res {
-            Ok(true) => {
-                let so = self.rm.rm_so.cast_unsigned();
-                let eo = self.rm.rm_eo.cast_unsigned();
-
-                if so == eo {
-                    if eo >= self.haystack.len() {
-                        self.is_done = true;
-                    } else {
-                        // MINRX_REG_RESUME only repositions when `rm_eo > 0`,
-                        // so an empty match would otherwise be found again
-                        // forever. This bumps it forward one character.
-                        self.rm.rm_eo += 1;
-                    }
-                }
-
-                self.resuming = true;
-                Some(Ok(Match { start: so, end: eo }))
-            }
-            Ok(false) => {
-                self.is_done = true;
-                None
-            }
-            Err(e) => {
-                self.is_done = true;
-                Some(Err(e))
-            }
-        }
+        let found = self.cursor.advance(std::slice::from_mut(&mut self.rm))?;
+        Some(found.map(|()| Match {
+            start: self.rm.rm_so.cast_unsigned(),
+            end: self.rm.rm_eo.cast_unsigned(),
+        }))
     }
+}
+
+impl Iterator for CapturesIter<'_, '_> {
+    type Item = Result<Box<[Option<Match>]>, MatchError>;
+
+    /// Advances to the captures of the next match.
+    ///
+    /// # Errors
+    ///
+    /// This method returns an error if there is an internal failure of the
+    /// MinRX library, or an allocation failure (it ought not to allocate at
+    /// this stage, though). Therefore, this is unlikely to error.
+    fn next(&mut self) -> Option<Self::Item> {
+        let found = self.cursor.advance(&mut self.rm)?;
+        Some(found.map(|()| captures_from(&self.rm)))
+    }
+}
+
+fn captures_from(rm: &[minrx_regmatch_t]) -> Box<[Option<Match>]> {
+    rm.iter()
+        .map(|m| {
+            Some(Match {
+                start: m.rm_so.try_into().ok()?,
+                end: m.rm_eo.try_into().ok()?,
+            })
+        })
+        .collect()
 }
 
 #[inline]
